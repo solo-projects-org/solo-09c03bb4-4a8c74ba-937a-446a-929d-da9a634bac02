@@ -24,7 +24,7 @@ Semantics (from the task contract):
 from __future__ import annotations
 
 import heapq
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 BYTE_COUNT = 256
@@ -276,57 +276,95 @@ def build_merge_table(raw_rules: Any) -> MergeTable:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Persistent byte trie + special tokens
+# ---------------------------------------------------------------------------
+
+
+def trie_insert(root: Dict[int, Any], buf: bytes, token_id: int) -> Dict[int, Any]:
+    """Return a new trie root with ``buf -> token_id`` added (path copying)."""
+    new_root = dict(root)
+    node = new_root
+    for b in buf:
+        child = node.get(b)
+        child = dict(child) if child is not None else {}
+        node[b] = child
+        node = child
+    node[-1] = token_id
+    return new_root
+
+
+def trie_remove(root: Dict[int, Any], buf: bytes) -> Dict[int, Any]:
+    """Return a new trie root with the terminal for ``buf`` removed."""
+    new_root = dict(root)
+    node = new_root
+    for b in buf:
+        node[b] = dict(node[b])
+        node = node[b]
+    node.pop(-1, None)
+    return new_root
+
+
 @dataclass(frozen=True)
 class SpecialIndex:
-    """Immutable special-token map + longest-match trie."""
+    """Special-token view backed by a persistent byte trie.
+
+    The trie is a nested ``dict`` keyed by byte values (0..255) with the
+    terminal marker -1 mapped to the token id.  Insert/remove clone only the
+    nodes on the touched byte path and share every other node with the
+    previous root, so each revision snapshot costs O(token length) regardless
+    of vocabulary size.  Full text/id maps are only kept for the live
+    revision; historical snapshots carry just their immutable trie root.
+    """
 
     revision: int
-    mapping: Dict[str, int] = field(default_factory=dict)
-    id_to_text: Dict[int, str] = field(default_factory=dict)
-    trie: Dict[Any, Any] = field(default_factory=dict)
-    max_len: int = 0
+    trie_root: Dict[int, Any]
+    size: int = 0
+    max_bytes: int = 0
+    mapping: Optional[Dict[str, int]] = None
+    id_to_text: Optional[Dict[int, str]] = None
 
     @staticmethod
     def build(revision: int, mapping: Dict[str, int]) -> "SpecialIndex":
-        trie: Dict[Any, Any] = {}
+        root: Dict[int, Any] = {}
         id_to_text: Dict[int, str] = {}
         max_len = 0
         for text, tid in mapping.items():
             id_to_text[tid] = text
-            node = trie
-            for ch in text:
-                nxt = node.get(ch)
+            buf = text.encode("utf-8")
+            if len(buf) > max_len:
+                max_len = len(buf)
+            node = root
+            for b in buf:
+                nxt = node.get(b)
                 if nxt is None:
                     nxt = {}
-                    node[ch] = nxt
+                    node[b] = nxt
                 node = nxt
-            node["\0"] = tid  # terminal marker (strings never contain NUL from JSON)
-            if len(text) > max_len:
-                max_len = len(text)
-        return SpecialIndex(revision=revision, mapping=dict(mapping),
-                            id_to_text=id_to_text, trie=trie, max_len=max_len)
+            node[-1] = tid
+        return SpecialIndex(revision=revision, trie_root=root, size=len(mapping),
+                            max_bytes=max_len, mapping=dict(mapping), id_to_text=id_to_text)
 
-    def match_at(self, text: str, pos: int) -> Optional[Tuple[int, int, int]]:
-        """Return (char_end, token_id, char_len) of the longest special match
-        starting exactly at ``pos``, or None."""
-        node = self.trie
+    def match_at(self, buf: bytes, pos: int) -> Optional[Tuple[int, int]]:
+        """Return (byte_end, token_id) of the longest special match starting
+        exactly at ``pos`` in ``buf``, or None."""
+        node = self.trie_root
         best_end = -1
         best_id: Optional[int] = None
-        n = len(text)
+        n = len(buf)
         j = pos
         while j < n:
-            nxt = node.get(text[j])
-            if nxt is None:
+            node = node.get(buf[j])
+            if node is None:
                 break
-            node = nxt
             j += 1
-            tid = node.get("\0")
+            tid = node.get(-1)
             if tid is not None:
                 best_end = j
                 best_id = tid
         if best_id is None:
             return None
-        return best_end, best_id, best_end - pos
+        return best_end, best_id
 
 
 def normalize_special_entries(raw: Any) -> Tuple[List[Tuple[str, Optional[int]]], List[str]]:
@@ -476,56 +514,108 @@ class SpecialBatch:  # convenience type for tests
 # ---------------------------------------------------------------------------
 
 
+class Snapshot:
+    """Immutable per-revision view: the exact table + specials in force then."""
+
+    __slots__ = ("revision", "table", "specials")
+
+    def __init__(self, revision: int, table: "MergeTable", specials: SpecialIndex):
+        self.revision = revision
+        self.table = table
+        self.specials = specials
+
+
 class TokenizerState:
-    """Immutable-ish state holder; mutation creates a new state."""
+    """Live tokenizer state with per-revision persistent snapshots.
+
+    Every revision keeps an immutable :class:`Snapshot` referencing the merge
+    table and a persistent-trie :class:`SpecialIndex`.  Consecutive trie roots
+    share almost all their nodes, so a hot update costs O(token length) rather
+    than a full vocabulary rebuild.  Full text/id maps exist only for the live
+    revision; history never retains copies of the whole vocabulary.
+    """
 
     def __init__(self, table: Optional[MergeTable] = None,
                  specials: Optional[SpecialIndex] = None,
                  revision: int = 0):
         self.table: MergeTable = table or MergeTable(())
-        self.specials: SpecialIndex = specials or SpecialIndex.build(0, {})
+        live = specials or SpecialIndex.build(0, {})
+        self.specials: SpecialIndex = live
         self.revision: int = revision
-        # History of special snapshots keyed by revision (for optional pinning).
-        self.special_history: Dict[int, SpecialIndex] = {self.revision: self.specials}
+        self.live_mapping: Dict[str, int] = dict(live.mapping or {})
+        self.live_id_to_text: Dict[int, str] = dict(live.id_to_text or {})
+        self.live_root: Dict[int, Any] = live.trie_root
+        self.max_bytes: int = live.max_bytes
+        self._len_counts: Optional[Dict[int, int]] = None
+        self.snapshots: Dict[int, Snapshot] = {revision: Snapshot(revision, self.table, live)}
 
-    def with_table(self, table: MergeTable) -> "TokenizerState":
-        s = TokenizerState(table=table, specials=self.specials, revision=self.revision)
-        s.special_history = dict(self.special_history)
-        return s
+    # -- merge-table reload -------------------------------------------------
+    def with_table(self, table: "MergeTable") -> "TokenizerState":
+        """Atomically install a validated table.
+
+        Rejects output ids occupied by a live special token and only
+        re-points the *current* revision; historical snapshots keep the table
+        that was in force when they were created.
+        """
+        for out_id in table.output_ids:
+            owner = self.live_id_to_text.get(out_id)
+            if owner is not None:
+                raise TokenizerError(
+                    f"merge table rejected: output id {out_id} is in use by special token {owner!r}",
+                    409, "id_conflict",
+                )
+        live = SpecialIndex(self.revision, self.live_root, len(self.live_mapping),
+                            self.max_bytes, self.live_mapping, self.live_id_to_text)
+        snap_specials = SpecialIndex(self.revision, self.live_root,
+                                     len(self.live_mapping), self.max_bytes)
+        self.table = table
+        self.specials = live
+        self.snapshots[self.revision] = Snapshot(self.revision, table, snap_specials)
+        return self
+
+    def _length_histogram(self) -> Dict[int, int]:
+        if self._len_counts is None:
+            counts: Dict[int, int] = {}
+            for text in self.live_mapping:
+                ln = len(text.encode("utf-8"))
+                counts[ln] = counts.get(ln, 0) + 1
+            self._len_counts = counts
+        return self._len_counts
+
+    def pinned_view(self, revision: int) -> "TokenizerState":
+        """Return an immutable state replaying exactly one revision."""
+        snap = self.snapshots.get(revision)
+        if snap is None:
+            raise TokenizerError(
+                f"unknown revision {revision}; current service revision is {self.revision}",
+                404, "unknown_revision",
+            )
+        return TokenizerState(table=snap.table, specials=snap.specials, revision=revision)
 
     def apply_special_batch(self, adds: Sequence[Tuple[str, Optional[int]]],
                             removes: Sequence[str]) -> Tuple["TokenizerState", int, List[Tuple[str, int]], List[str]]:
-        """Validate atomically and return (new_state, new_revision, applied_adds, applied_removes)."""
-        current_map = dict(self.specials.mapping)
-        current_ids = set(self.specials.id_to_text.keys())
-        merge_ids = set(self.table.output_ids)
+        """Validate atomically and commit one revision increment.
 
-        # Work on a tentative copy; everything is validated before mutation.
-        new_map = dict(current_map)
-        new_id_to_text = dict(self.specials.id_to_text)
-        applied_adds: List[Tuple[str, int]] = []
-        applied_removes: List[str] = []
+        On any conflict the live maps, trie, revision and history are all
+        untouched.  Returns (self, new_revision, applied_adds, applied_removes).
+        """
+        current_map = self.live_mapping
+        merge_ids = self.table.output_ids
 
-        used_ids = set(current_ids) | merge_ids | set(range(BYTE_COUNT))
+        # ---- Phase 1: validate; no mutation before every check passes.
+        used_ids = set(self.live_id_to_text) | set(merge_ids) | set(range(BYTE_COUNT))
         auto_id = MIN_NEW_ID
         while auto_id in used_ids:
             auto_id += 1
 
-        # --- removals first (validate existence) ---
         seen_rm: set[str] = set()
         for name in removes:
             if name in seen_rm:
                 raise TokenizerError(f"duplicate removal of special token {name!r}", 409, "conflict")
             seen_rm.add(name)
-            if name not in new_map:
+            if name not in current_map:
                 raise TokenizerError(f"cannot remove special token {name!r}: not present", 409, "not_found")
-        for name in removes:
-            tid = new_map.pop(name)
-            new_id_to_text.pop(tid, None)
-            used_ids.discard(tid)
-            applied_removes.append(name)
 
-        # --- additions / upserts ---
         seen_add_names: Dict[str, int] = {}
         seen_add_ids: Dict[int, str] = {}
         for name, tid in adds:
@@ -536,7 +626,6 @@ class TokenizerState:
                         f"special token {name!r} added twice with conflicting ids {prev_id} and {tid}",
                         409, "conflict",
                     )
-                # Duplicate identical entry inside one batch: collapse.
                 tid = prev_id
             if tid is None:
                 tid = auto_id
@@ -565,7 +654,7 @@ class TokenizerState:
                     f"cannot change to {tid} in a batch (remove it first)",
                     409, "conflict",
                 )
-            existing_text = new_id_to_text.get(tid)
+            existing_text = self.live_id_to_text.get(tid)
             if existing_text is not None and existing_text != name:
                 raise TokenizerError(
                     f"special id {tid} already used by special token {existing_text!r}",
@@ -574,28 +663,57 @@ class TokenizerState:
             seen_add_names[name] = tid
             seen_add_ids[tid] = name
 
-        # Commit additions.
+        # ---- Phase 2: commit (no failure path beyond this point).
+        applied_adds: List[Tuple[str, int]] = []
+        applied_removes: List[str] = []
+        root = self.live_root
+        max_bytes = self.max_bytes
+        len_counts = dict(self._length_histogram())
+
+        for name in removes:
+            buf = name.encode("utf-8")
+            root = trie_remove(root, buf)
+            tid = current_map.pop(name)
+            self.live_id_to_text.pop(tid, None)
+            c = len_counts.get(len(buf), 0) - 1
+            if c <= 0:
+                len_counts.pop(len(buf), None)
+            else:
+                len_counts[len(buf)] = c
+            applied_removes.append(name)
+
         for name, tid in seen_add_names.items():
-            if name in new_map and new_map[name] == tid:
-                # Idempotent re-add of identical mapping.
-                applied_adds.append((name, tid))
+            if name in current_map and current_map[name] == tid:
+                applied_adds.append((name, tid))  # idempotent re-add
                 continue
-            old_tid = new_map.get(name)
+            old_tid = current_map.get(name)
             if old_tid is not None:
-                new_id_to_text.pop(old_tid, None)
-            new_map[name] = tid
-            new_id_to_text[tid] = name
-            used_ids.add(tid)
+                self.live_id_to_text.pop(old_tid, None)
+            current_map[name] = tid
+            self.live_id_to_text[tid] = name
+            buf = name.encode("utf-8")
+            root = trie_insert(root, buf, tid)
+            len_counts[len(buf)] = len_counts.get(len(buf), 0) + 1
+            if len(buf) > max_bytes:
+                max_bytes = len(buf)
             applied_adds.append((name, tid))
 
+        max_bytes = max(len_counts) if len_counts else 0
+
         new_revision = self.revision + 1
-        new_specials = SpecialIndex.build(new_revision, new_map)
-        new_state = TokenizerState(table=self.table, specials=new_specials, revision=new_revision)
-        new_state.special_history = dict(self.special_history)
-        new_state.special_history[new_revision] = new_specials
-        # Bound history growth defensively (batches are at most a few hundred
-        # in practice); keep all revisions anyway since each snapshot is tiny.
-        return new_state, new_revision, applied_adds, applied_removes
+        # Stored snapshots are trie-only: historical revisions never retain the
+        # live vocabulary maps.  The live SpecialIndex keeps those maps for
+        # validation and the /api/state response.
+        snap_specials = SpecialIndex(new_revision, root, len(current_map), max_bytes)
+        new_specials = SpecialIndex(new_revision, root, len(current_map), max_bytes,
+                                    current_map, self.live_id_to_text)
+        self.revision = new_revision
+        self.live_root = root
+        self.max_bytes = max_bytes
+        self._len_counts = len_counts
+        self.specials = new_specials
+        self.snapshots[new_revision] = Snapshot(new_revision, self.table, snap_specials)
+        return self, new_revision, applied_adds, applied_removes
 
 
 # ---------------------------------------------------------------------------
@@ -731,30 +849,35 @@ class TokenResult:
 
 
 def _split_special_and_encode(text: str, specials: SpecialIndex, table: MergeTable) -> List[Tuple[int, bytes]]:
-    """Return ordered final tokens as ``(id, exact_utf8_byte_span)``."""
+    """Return ordered final tokens as ``(id, exact_utf8_byte_span)``.
+
+    Special matching runs on the raw UTF-8 byte buffer (longest match at the
+    earliest start, non-overlapping); the ordinary byte spans between matches
+    are fed to the byte-level BPE encoder.
+    """
     records: List[Tuple[int, bytes]] = []
-    n = len(text)
+    data = text.encode("utf-8")
+    n = len(data)
     pos = 0
     ordinary_start = 0
-    have_trie = bool(specials.mapping)
+    have_trie = specials.size > 0
 
-    def flush_ordinary(end_char: int) -> None:
-        if end_char <= ordinary_start:
+    def flush_ordinary(end_byte: int) -> None:
+        if end_byte <= ordinary_start:
             return
-        segment = text[ordinary_start:end_char].encode("utf-8")
+        segment = data[ordinary_start:end_byte]
         for tid, b, e in bpe_encode_bytes(segment, table):
             records.append((tid, segment[b:e]))
 
     while pos < n:
-        match = specials.match_at(text, pos) if have_trie else None
+        match = specials.match_at(data, pos) if have_trie else None
         if match is None:
             pos += 1
             continue
-        end_char, tid, _len = match
+        end_byte, tid = match
         flush_ordinary(pos)
-        # Special token byte span: prefer the exact substring encoding.
-        records.append((tid, text[pos:end_char].encode("utf-8")))
-        pos = end_char
+        records.append((tid, data[pos:end_byte]))
+        pos = end_byte
         ordinary_start = pos
     flush_ordinary(n)
     return records

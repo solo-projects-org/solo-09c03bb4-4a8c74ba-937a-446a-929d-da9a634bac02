@@ -208,50 +208,98 @@ function buildMergeTable(rawRules) {
   return new MergeTable(rules);
 }
 
+// ---------------------------------------------------------------- persistent byte trie
+//
+// Hot updates run thousands of times against a vocabulary of tens of thousands
+// of specials.  Building a fresh trie and copying every snapshot per batch was
+// O(vocab) per update and made memory grow by a full vocabulary copy per
+// revision.  Instead the trie is persistent: insert/remove clone only the nodes
+// on the affected byte path (~12..32 nodes) and share every other node with
+// the previous root, so a revision snapshot costs O(token length) regardless
+// of vocabulary size.
+//
+// A node is a Map keyed by byte values (0..255); the terminal marker is the
+// numeric key -1 mapped to the token id.  Map nodes are essential here: plain
+// objects keyed by decimal byte strings grow indexed-elements backing stores
+// sized to the largest key, which made a 16k-token trie cost ~8x more memory.
+const TERMINAL = -1;
+
+function trieInsert(root, bytes, id) {
+  // Returns a new root with the bytes -> id path added.
+  const newRoot = new Map(root);
+  let node = newRoot;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    const child = new Map(node.get(b));
+    node.set(b, child);
+    node = child;
+  }
+  node.set(TERMINAL, id);
+  return newRoot;
+}
+
+function trieRemove(root, bytes) {
+  // Returns a new root with the bytes terminal removed.  The (now empty)
+  // suffix nodes are simply dropped; shared prefixes stay shared.
+  const newRoot = new Map(root);
+  let node = newRoot;
+  for (let i = 0; i < bytes.length; i++) {
+    const copy = new Map(node.get(bytes[i]));
+    node.set(bytes[i], copy);
+    node = copy;
+  }
+  node.delete(TERMINAL);
+  return newRoot;
+}
+
 // ---------------------------------------------------------------- special index
 
 class SpecialIndex {
-  constructor(revision, mapping) {
+  // Live index: backed by the mutable maps plus a persistent trie root.
+  // Pinned/historical indexes pass the same constructor with null maps.
+  constructor(revision, root, size, maxBytes, mapping = null, idToText = null) {
     this.revision = revision;
-    this.mapping = new Map(Object.entries(mapping).map(([k, v]) => [k, Number(v)]));
-    this.idToText = new Map();
-    this.trie = new Map(); // byte -> node Map; terminal at key -1 -> id
-    this.maxBytes = 0;
-    for (const [text, id] of this.mapping) {
-      this.idToText.set(id, text);
+    this.trieRoot = root;
+    this._size = size;
+    this.maxBytes = maxBytes;
+    this.mapping = mapping; // Map<text, id> for the live revision, else null
+    this.idToText = idToText; // Map<id, text> for the live revision, else null
+  }
+
+  static build(revision, mappingObj) {
+    const mapping = new Map(Object.entries(mappingObj).map(([k, v]) => [k, Number(v)]));
+    const idToText = new Map();
+    let root = new Map();
+    let maxBytes = 0;
+    for (const [text, id] of mapping) {
+      idToText.set(id, text);
       const buf = Buffer.from(text, "utf8");
-      if (buf.length > this.maxBytes) this.maxBytes = buf.length;
-      let node = this.trie;
-      for (const byte of buf) {
-        let next = node.get(byte);
-        if (!next) { next = new Map(); node.set(byte, next); }
-        node = next;
-      }
-      node.set(-1, id);
+      if (buf.length > maxBytes) maxBytes = buf.length;
+      root = trieInsert(root, buf, id);
     }
+    return new SpecialIndex(revision, root, mapping.size, maxBytes, mapping, idToText);
   }
 
   // Longest special match starting at byte position pos in buf.
   // Returns {end, id} or null.
   matchAt(buf, pos) {
-    let node = this.trie;
+    let node = this.trieRoot;
     let bestEnd = -1;
     let bestId = null;
     const n = buf.length;
     let j = pos;
     while (j < n) {
-      const next = node.get(buf[j]);
-      if (!next) break;
-      node = next;
+      node = node.get(buf[j]);
+      if (!node) break;
       j++;
-      const tid = node.get(-1);
+      const tid = node.get(TERMINAL);
       if (tid !== undefined) { bestEnd = j; bestId = tid; }
     }
     if (bestId === null) return null;
     return { end: bestEnd, id: bestId };
   }
-  get size() { return this.mapping.size; }
-  toObject() { return Object.fromEntries(this.mapping); }
+  get size() { return this._size; }
+  toObject() { return this.mapping ? Object.fromEntries(this.mapping) : {}; }
 }
 
 // ---------------------------------------------------------------- special batch normalization
@@ -382,29 +430,97 @@ function normalizeSpecialEntries(raw) {
 }
 
 // ---------------------------------------------------------------- state
+//
+// Every revision gets an immutable Snapshot { revision, table, specials }.
+// Specials are a persistent trie so consecutive snapshots share almost all
+// their nodes; the table is an immutable MergeTable and is referenced, not
+// copied.  Merge-table reloads only re-point the *current* revision's snapshot
+// at the new table, so pinned historical revisions keep replaying the table
+// and specials that were in force when they were created.
+
+class Snapshot {
+  constructor(revision, table, specials) {
+    this.revision = revision;
+    this.table = table;
+    this.specials = specials; // SpecialIndex (persistent trie root)
+  }
+}
 
 class TokenizerState {
-  constructor(table = new MergeTable([]), specials = new SpecialIndex(0, {}), revision = 0) {
+  constructor(table = new MergeTable([]), specials = null, revision = 0) {
     this.table = table;
-    this.specials = specials;
     this.revision = revision;
-    this.history = new Map([[revision, specials]]);
+    const live = specials || SpecialIndex.build(0, {});
+    this.specials = live;
+    // Mutable live maps are the working set for validation and for the
+    // /api/state response.  History is carried only by persistent trie roots
+    // inside the per-revision snapshots, so old revisions never retain copies
+    // of the full vocabulary maps.
+    this.liveMapping = live.mapping || new Map();
+    this.liveIdToText = live.idToText || new Map();
+    this.liveRoot = live.trieRoot;
+    this.maxBytes = live.maxBytes;
+    this._lenCounts = null; // lazily built histogram of token byte lengths
+    this.snapshots = new Map([[revision, new Snapshot(revision, table, live)]]);
   }
-  withTable(table) {
-    const s = new TokenizerState(table, this.specials, this.revision);
-    s.history = new Map(this.history);
-    return s;
-  }
-  applySpecialBatch(adds, removes) {
-    const currentMap = new Map(this.specials.mapping);
-    const currentIds = new Set(this.specials.idToText.keys());
-    const mergeIds = new Set(this.table.outputIds);
 
-    const newMap = new Map(currentMap);
-    const newIdToText = new Map(this.specials.idToText);
-    const appliedAdds = [];
-    const appliedRemoves = [];
-    const usedIds = new Set([...currentIds, ...mergeIds]);
+  // -- merge-table reload --------------------------------------------------
+  // Atomic: the new table has already been fully validated by buildMergeTable.
+  // Reject any output id that is occupied by a live special token, and never
+  // touch historical revision snapshots.
+  withTable(table) {
+    for (const outId of table.outputIds) {
+      const owner = this.liveIdToText.get(outId);
+      if (owner !== undefined) {
+        throw new TokenizerError(
+          `merge table rejected: output id ${outId} is in use by special token ${JSON.stringify(owner)}`,
+          409, "id_conflict");
+      }
+    }
+    // Re-point only the current revision's snapshot; older snapshots keep the
+    // table that was in force when they were created.  The stored snapshot is
+    // trie-only; the live index keeps the vocabulary maps.
+    const live = new SpecialIndex(this.revision, this.liveRoot, this.liveMapping.size,
+      this.maxBytes, this.liveMapping, this.liveIdToText);
+    const snapSpecials = new SpecialIndex(this.revision, this.liveRoot,
+      this.liveMapping.size, this.maxBytes);
+    this.snapshots.set(this.revision, new Snapshot(this.revision, table, snapSpecials));
+    this.table = table;
+    this.specials = live;
+    return this;
+  }
+
+  _lengthHistogram() {
+    if (this._lenCounts) return this._lenCounts;
+    const counts = new Map();
+    for (const text of this.liveMapping.keys()) {
+      const len = Buffer.byteLength(text, "utf8");
+      counts.set(len, (counts.get(len) || 0) + 1);
+    }
+    this._lenCounts = counts;
+    return counts;
+  }
+
+  // Immutable view replaying exactly the table + specials of one revision.
+  pinnedView(rev) {
+    const snap = this.snapshots.get(rev);
+    if (!snap) {
+      throw new TokenizerError(
+        `unknown revision ${rev}; current service revision is ${this.revision}`,
+        404, "unknown_revision");
+    }
+    return new TokenizerState(snap.table, snap.specials, rev);
+  }
+
+  applySpecialBatch(adds, removes) {
+    const currentMap = this.liveMapping;
+    const mergeIds = this.table.outputIds;
+
+    // ---- Phase 1: validate everything against the live maps.  No state is
+    // mutated until every check has passed, so a rejected batch leaves both
+    // the revision and the vocabulary atomically untouched.
+    const usedIds = new Set(this.liveIdToText.keys());
+    for (const id of mergeIds) usedIds.add(id);
     for (let i = 0; i < BYTE_COUNT; i++) usedIds.add(i);
     let autoId = MIN_NEW_ID;
     while (usedIds.has(autoId)) autoId++;
@@ -415,16 +531,9 @@ class TokenizerState {
         throw new TokenizerError(`duplicate removal of special token ${JSON.stringify(name)}`, 409, "conflict");
       }
       seenRm.add(name);
-      if (!newMap.has(name)) {
+      if (!currentMap.has(name)) {
         throw new TokenizerError(`cannot remove special token ${JSON.stringify(name)}: not present`, 409, "not_found");
       }
-    }
-    for (const name of removes) {
-      const tid = newMap.get(name);
-      newMap.delete(name);
-      newIdToText.delete(tid);
-      usedIds.delete(tid);
-      appliedRemoves.push(name);
     }
 
     const seenAddNames = new Map(); // name -> id
@@ -466,7 +575,7 @@ class TokenizerState {
           `special token ${JSON.stringify(name)} already exists with id ${existing}; ` +
           `cannot change to ${tid} in a batch (remove it first)`, 409, "conflict");
       }
-      const existingText = newIdToText.get(tid);
+      const existingText = this.liveIdToText.get(tid);
       if (existingText !== undefined && existingText !== name) {
         throw new TokenizerError(
           `special id ${tid} already used by special token ${JSON.stringify(existingText)}`,
@@ -476,25 +585,58 @@ class TokenizerState {
       seenAddIds.set(tid, name);
     }
 
+    // ---- Phase 2: commit.  Derive the new persistent trie via path copying
+    // (only the touched byte paths allocate), then update the live maps in
+    // place.  No failure path exists from here onward.
+    const appliedAdds = [];
+    const appliedRemoves = [];
+    let root = this.liveRoot;
+    let maxBytes = this.maxBytes;
+    const lenCounts = new Map(this._lengthHistogram());
+
+    for (const name of removes) {
+      const buf = Buffer.from(name, "utf8");
+      root = trieRemove(root, buf);
+      const tid = currentMap.get(name);
+      currentMap.delete(name);
+      this.liveIdToText.delete(tid);
+      const c = (lenCounts.get(buf.length) || 0) - 1;
+      if (c <= 0) lenCounts.delete(buf.length);
+      else lenCounts.set(buf.length, c);
+      appliedRemoves.push(name);
+    }
     for (const [name, tid] of seenAddNames) {
-      if (newMap.has(name) && newMap.get(name) === tid) {
-        appliedAdds.push({ token: name, id: tid });
+      if (currentMap.has(name) && currentMap.get(name) === tid) {
+        appliedAdds.push({ token: name, id: tid }); // idempotent re-add
         continue;
       }
-      const oldTid = newMap.get(name);
-      if (oldTid !== undefined) newIdToText.delete(oldTid);
-      newMap.set(name, tid);
-      newIdToText.set(tid, name);
-      usedIds.add(tid);
+      const oldTid = currentMap.get(name);
+      if (oldTid !== undefined) this.liveIdToText.delete(oldTid);
+      currentMap.set(name, tid);
+      this.liveIdToText.set(tid, name);
+      const buf = Buffer.from(name, "utf8");
+      root = trieInsert(root, buf, tid);
+      lenCounts.set(buf.length, (lenCounts.get(buf.length) || 0) + 1);
+      if (buf.length > maxBytes) maxBytes = buf.length;
       appliedAdds.push({ token: name, id: tid });
     }
+    if (lenCounts.size === 0) maxBytes = 0;
+    else if (maxBytes > 0 && !lenCounts.has(maxBytes)) maxBytes = Math.max(...lenCounts.keys());
 
     const newRevision = this.revision + 1;
-    const newSpecials = new SpecialIndex(newRevision, Object.fromEntries(newMap));
-    const newState = new TokenizerState(this.table, newSpecials, newRevision);
-    newState.history = new Map(this.history);
-    newState.history.set(newRevision, newSpecials);
-    return { state: newState, revision: newRevision, appliedAdds, appliedRemoves };
+    // The stored snapshot is trie-only: historical revisions must not retain
+    // the live vocabulary maps.  The live SpecialIndex keeps those maps for
+    // validation and /api/state.
+    const snapSpecials = new SpecialIndex(newRevision, root, currentMap.size, maxBytes);
+    const liveSpecials = new SpecialIndex(newRevision, root, currentMap.size,
+      maxBytes, currentMap, this.liveIdToText);
+    this.revision = newRevision;
+    this.liveRoot = root;
+    this.maxBytes = maxBytes;
+    this._lenCounts = lenCounts;
+    this.specials = liveSpecials;
+    this.snapshots.set(newRevision, new Snapshot(newRevision, this.table, snapSpecials));
+    return { state: this, revision: newRevision, appliedAdds, appliedRemoves };
   }
 }
 

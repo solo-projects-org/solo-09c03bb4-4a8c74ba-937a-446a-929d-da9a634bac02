@@ -243,6 +243,65 @@ def main():
         st, state = call("GET", "/api/state")
         check("final state coherent revision 13", state.get("revision") == 13, state.get("revision"))
 
+        # --- Multi-revision snapshots: pinned replay and table reload --------
+        st, body = call("POST", "/api/reset")
+        check("reset 200", st == 200 and body.get("revision") == 0, (st, body))
+
+        # Table v1: only (98,99)->257.
+        st, body = call("POST", "/api/merge-table", {"rules": [[98, 99, 257]]})
+        check("snapshot table v1 loaded", st == 200 and body.get("loaded") == 1, (st, body))
+        # Revision 1: add special bc -> 300.
+        st, body = call("POST", "/api/special-tokens", {"add": {"bc": 300}})
+        check("snapshot rev1 add bc", st == 200 and body.get("revision") == 1, body)
+        st, body = call("POST", "/api/tokenize", {"text": "abbc", "revision": 1})
+        check("abbc rev1 -> [97,98,300]", body.get("ids") == [97, 98, 300], body)
+        # Revision 2: remove bc.
+        st, body = call("POST", "/api/special-tokens", {"remove": ["bc"]})
+        check("snapshot rev2 remove bc", st == 200 and body.get("revision") == 2, body)
+        # Reload table with (97,98)->300: 300 is now free, must succeed and
+        # must not move the special-token revision.
+        st, body = call("POST", "/api/merge-table", {"rules": [[97, 98, 300]]})
+        check("reload freed id 300 ok", st == 200 and body.get("revision") == 2, body)
+        # Pinned rev1 still replays the OLD table plus bc->300.
+        st, body = call("POST", "/api/tokenize", {"text": "abbc", "revision": 1})
+        check("pinned rev1 unchanged after reload", body.get("ids") == [97, 98, 300]
+              and body.get("revision") == 1, body)
+        # Current rev2 uses the new table and has no bc special.
+        st, body = call("POST", "/api/tokenize", {"text": "abbc", "revision": 2})
+        check("rev2 new table -> [300,98,99]", body.get("ids") == [300, 98, 99], body)
+        st, body = call("POST", "/api/tokenize", {"text": "abbc"})
+        check("default pin uses current rev2", body.get("ids") == [300, 98, 99], body)
+        # Rev0 remains replayable with the first table and no specials.
+        st, body = call("POST", "/api/tokenize", {"text": "abbc", "revision": 0})
+        check("rev0 replay", body.get("ids") == [97, 98, 257] and body.get("revision") == 0, body)
+
+        # Reload must reject an output id occupied by a live special token and
+        # leave everything (including old revisions) untouched.
+        st, body = call("POST", "/api/special-tokens", {"add": {"xy": 400}})
+        check("add xy 400", st == 200 and body.get("revision") == 3, body)
+        st, body = call("POST", "/api/merge-table", {"rules": [[97, 99, 400]]})
+        check("reload colliding special id rejected", st in (400, 409)
+              and body.get("code") == "id_conflict", (st, body))
+        st, state = call("GET", "/api/state")
+        check("table intact after rejected reload", state.get("merge_rule_count") == 1
+              and state["special_tokens"].get("xy") == 400, state)
+        st, body = call("POST", "/api/tokenize", {"text": "abbc", "revision": 1})
+        check("old revision still correct after rejected reload", body.get("ids") == [97, 98, 300], body)
+
+        # Unknown / illegal revision pins are 4xx, never a silent fallback.
+        st, body = call("POST", "/api/tokenize", {"text": "abbc", "revision": 999})
+        check("unknown revision 404", st == 404 and body.get("code") == "unknown_revision", (st, body))
+        st, body = call("POST", "/api/tokenize", {"text": "abbc", "revision": -1})
+        check("negative revision 400", st == 400 and body.get("code") == "bad_revision", (st, body))
+        st, body = call("POST", "/api/tokenize", {"text": "abbc", "revision": "v2"})
+        check("non-integer revision 400", st == 400 and body.get("code") == "bad_revision", (st, body))
+        st, body = call("POST", "/api/tokenize", {"text": "abbc", "revision": 1.5})
+        check("fractional revision 400", st == 400 and body.get("code") == "bad_revision", (st, body))
+        st, body = call("GET", "/api/tokenize?text=abbc&revision=77")
+        check("GET unknown revision 404", st == 404 and body.get("code") == "unknown_revision", (st, body))
+        st, body = call("GET", "/api/tokenize?text=abbc&revision=1")
+        check("GET good pin works", st == 200 and body.get("ids") == [97, 98, 300], (st, body))
+
         return finish(0 if not failures else 1)
 
     finally:

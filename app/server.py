@@ -43,6 +43,10 @@ from engine import (  # noqa: E402
 )
 
 MAX_BODY_BYTES = 128 * 1024 * 1024  # generous; benchmark batch is ~1 MiB
+# Above this many live special tokens, hot-update responses stop echoing the
+# full vocabulary (it would dwarf the per-update delta); GET /api/state still
+# returns the complete mapping.
+LARGE_ECHO_TOKEN_COUNT = 4096
 
 STATE_LOCK = threading.RLock()
 STATE: TokenizerState = TokenizerState()
@@ -109,12 +113,16 @@ def normalize_item(raw_item, parent: dict | None = None):
 
 
 def parse_tokenize_payload(payload, query: dict | None = None):
-    """Return (items, revision_pin)."""
+    """Return (items, revision_pin, raw_revision)."""
     query = query or {}
     rev_pin = None
+    raw_rev = None
 
     if isinstance(payload, dict):
-        rev_pin = payload.get("revision", payload.get("rev"))
+        if "revision" in payload:
+            raw_rev = payload.get("revision")
+        elif "rev" in payload:
+            raw_rev = payload.get("rev")
         # Unwrap common parameter containers.
         params = payload.get("parameters") or payload.get("params") or payload.get("options")
         if isinstance(params, dict):
@@ -141,12 +149,12 @@ def parse_tokenize_payload(payload, query: dict | None = None):
                 it["limit"] = top_limit
             if it["byte_limit"] is None and top_byte is not None:
                 it["byte_limit"] = top_byte
-        if rev_pin is not None:
-            rev_pin = _coerce_limit(rev_pin)
-        return items, rev_pin
+        if raw_rev is not None:
+            rev_pin = _coerce_limit(raw_rev)
+        return items, rev_pin, raw_rev
 
     if isinstance(payload, list):
-        return [normalize_item(e) for e in payload], None
+        return [normalize_item(e) for e in payload], None, None
 
     if payload is None:
         # GET query form.
@@ -155,7 +163,9 @@ def parse_tokenize_payload(payload, query: dict | None = None):
             raise TokenizerError("missing 'text' query parameter", 400, "missing_text")
         limit = _coerce_limit(query.get("limit"))
         byte_limit = _coerce_limit(query.get("max_bytes"))
-        return [{"text": text, "limit": limit, "byte_limit": byte_limit}], _coerce_limit(query.get("revision"))
+        qrev = query.get("revision")
+        return ([{"text": text, "limit": limit, "byte_limit": byte_limit}],
+                _coerce_limit(qrev), qrev)
 
     raise TokenizerError("request body must be a JSON object or array", 400, "bad_body")
 
@@ -396,7 +406,7 @@ class Handler(BaseHTTPRequestHandler):
         with STATE_LOCK:
             rev = STATE.revision
             nrules = len(STATE.table)
-            nspec = len(STATE.specials.mapping)
+            nspec = len(STATE.live_mapping)
         self._send_json({
             "ok": True,
             "service": "gsb-byte-bpe-tokenizer",
@@ -416,7 +426,7 @@ class Handler(BaseHTTPRequestHandler):
         with STATE_LOCK:
             rev = STATE.revision
             nrules = len(STATE.table)
-            nspec = len(STATE.specials.mapping)
+            nspec = len(STATE.live_mapping)
         self._send_json({
             "ok": True,
             "status": "ok",
@@ -436,9 +446,9 @@ class Handler(BaseHTTPRequestHandler):
                 "merge_revision": TABLE_REVISION,
                 "merge_rule_count": len(state.table),
                 "merge_rules": state.table.to_json(),
-                "special_token_count": len(state.specials.mapping),
-                "special_tokens": dict(state.specials.mapping),
-                "special_id_to_text": {str(k): v for k, v in state.specials.id_to_text.items()},
+                "special_token_count": len(state.live_mapping),
+                "special_tokens": dict(state.live_mapping),
+                "special_id_to_text": {str(k): v for k, v in state.live_id_to_text.items()},
             })
 
     def _handle_merge_get(self):
@@ -471,8 +481,9 @@ class Handler(BaseHTTPRequestHandler):
         # Accept {"merge_table": "...text..."} etc. inside build_merge_table.
         table = build_merge_table(payload)  # validates fully before touching state
         with STATE_LOCK:
-            new_state = STATE.with_table(table)
-            STATE = new_state
+            # with_table additionally rejects output ids occupied by a live
+            # special token; on conflict STATE is never reassigned.
+            STATE = STATE.with_table(table)
             TABLE_REVISION += 1
             table_rev = TABLE_REVISION
             rev = STATE.revision
@@ -510,18 +521,23 @@ class Handler(BaseHTTPRequestHandler):
             # STATE is never reassigned and revision stays unchanged.
             new_state, new_rev, applied_adds, applied_removes = STATE.apply_special_batch(adds, removes)
             STATE = new_state
-            mapping = dict(STATE.specials.mapping)
+            special_count = len(STATE.live_mapping)
 
-        self._send_json({
+        response = {
             "ok": True,
             "revision": new_rev,
             "added": [{"token": t, "id": i} for t, i in applied_adds],
             "removed": applied_removes,
             "add_count": len(applied_adds),
             "remove_count": len(applied_removes),
-            "special_tokens": mapping,
-            "special_token_count": len(mapping),
-        }, 200)
+            "special_token_count": special_count,
+        }
+        # The full vocabulary echo is only cheap for small maps; for a 10k+
+        # token curation vocabulary it would dominate every hot update, so the
+        # complete mapping stays available via GET /api/state instead.
+        if special_count <= LARGE_ECHO_TOKEN_COUNT:
+            response["special_tokens"] = dict(STATE.live_mapping)
+        self._send_json(response, 200)
 
     def _handle_reset(self):
         global TABLE_REVISION, STATE
@@ -537,14 +553,20 @@ class Handler(BaseHTTPRequestHandler):
             payload = None
         else:
             payload = self._read_json()
-        items, rev_pin = parse_tokenize_payload(payload, query)
+        items, rev_pin, raw_rev = parse_tokenize_payload(payload, query)
 
         with STATE_LOCK:
             state = STATE
             used_revision = state.revision
-            if rev_pin is not None and rev_pin in state.special_history:
-                pinned = state.special_history[rev_pin]
-                state = TokenizerState(table=state.table, specials=pinned, revision=rev_pin)
+            if raw_rev is not None:
+                # Explicit pin: an illegal or unknown revision is a client
+                # error (4xx), never a silent fallback to the newest state.
+                if (not isinstance(rev_pin, int) or isinstance(rev_pin, bool) or rev_pin < 0):
+                    raise TokenizerError(
+                        f"revision must be a non-negative integer, got {raw_rev!r}",
+                        400, "bad_revision",
+                    )
+                state = STATE.pinned_view(rev_pin)  # 404 unknown_revision if absent
                 used_revision = rev_pin
 
         results = []

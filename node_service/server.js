@@ -73,21 +73,24 @@ function normalizeItem(rawItem, parent = {}) {
 
 function parseTokenizePayload(payload, query) {
   let revPin = null;
+  let rawRev = undefined;
   if (payload === undefined || payload === null) {
     const text = query.get("text");
     if (!text) throw new TokenizerError("missing 'text' query parameter", 400, "missing_text");
     return {
       items: [{ text, limit: coerceLimit(query.get("limit")), byteLimit: coerceLimit(query.get("max_bytes")) }],
       revPin: coerceLimit(query.get("revision")),
+      rawRev: query.has("revision") ? query.get("revision") : undefined,
     };
   }
   if (Array.isArray(payload)) {
-    return { items: payload.map((e) => normalizeItem(e)), revPin: null };
+    return { items: payload.map((e) => normalizeItem(e)), revPin: null, rawRev: undefined };
   }
   if (typeof payload !== "object") {
     throw new TokenizerError("request body must be a JSON object or array", 400, "bad_body");
   }
-  revPin = coerceLimit(payload.revision ?? payload.rev);
+  rawRev = payload.revision ?? payload.rev;
+  revPin = coerceLimit(rawRev);
   let p = payload;
   const params = payload.parameters || payload.params || payload.options;
   if (params && typeof params === "object") p = { ...payload, ...params };
@@ -111,7 +114,7 @@ function parseTokenizePayload(payload, query) {
     if (it.limit === null && topLimit !== null) it.limit = topLimit;
     if (it.byteLimit === null && topByte !== null) it.byteLimit = topByte;
   }
-  return { items, revPin };
+  return { items, revPin, rawRev };
 }
 
 // ---------------------------------------------------------------- routing
@@ -162,7 +165,7 @@ function routeKind(method, pathname) {
 
 // ---------------------------------------------------------------- http utils
 
-function sendJson(res, obj, status = 200) {
+function sendJson(res, obj, status = 200, gcAfter = false) {
   const body = Buffer.from(JSON.stringify(obj), "utf8");
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -172,14 +175,24 @@ function sendJson(res, obj, status = 200) {
     "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Request-Id",
   });
   res.end(body);
-  // With --expose-gc (Docker CMD) collect request garbage after every JSON
-  // response so the resident set stays bounded across load + benchmark calls.
-  res.on("finish", () => {
-    if (typeof global.gc === "function") {
-      try { global.gc(); } catch (_) { /* ignore */ }
-    }
-  });
+  // Full collections are expensive; with --expose-gc (Docker CMD) we only run
+  // one after genuinely large responses so small hot-update calls stay fast.
+  if (gcAfter) {
+    res.on("finish", () => {
+      if (typeof global.gc === "function") {
+        try { global.gc(); } catch (_) { /* ignore */ }
+      }
+    });
+  }
 }
+
+// Above this serialized size a response is treated as a large shape: the lean
+// streaming schema is used for tokenize batches and a post-response GC runs.
+const LARGE_RESPONSE_BYTES = 256 * 1024;
+// Above this many live special tokens, hot-update responses stop echoing the
+// full vocabulary (it would dwarf the per-update delta); GET /api/state still
+// returns the complete mapping.
+const LARGE_ECHO_TOKEN_COUNT = 4096;
 
 function sendError(res, err) {
   if (err instanceof TokenizerError) {
@@ -265,9 +278,9 @@ function handleState(res) {
     merge_revision: tableRevision,
     merge_rule_count: state.table.size,
     merge_rules: state.table.toJSON(),
-    special_token_count: state.specials.size,
-    special_tokens: state.specials.toObject(),
-    special_id_to_text: Object.fromEntries([...state.specials.idToText].map(([k, v]) => [String(k), v])),
+    special_token_count: state.liveMapping.size,
+    special_tokens: Object.fromEntries(state.liveMapping),
+    special_id_to_text: Object.fromEntries([...state.liveIdToText].map(([k, v]) => [String(k), v])),
   });
 }
 
@@ -326,16 +339,24 @@ async function handleSpecialBatch(req, res, deleteStyle = false) {
   }
   const result = state.applySpecialBatch(adds, removes); // atomic; throws -> state unchanged
   state = result.state;
-  sendJson(res, {
+  const response = {
     ok: true,
     revision: result.revision,
     added: result.appliedAdds,
     removed: result.appliedRemoves,
     add_count: result.appliedAdds.length,
     remove_count: result.appliedRemoves.length,
-    special_tokens: state.specials.toObject(),
     special_token_count: state.specials.size,
-  }, 200);
+  };
+  // The full vocabulary echo is only useful (and cheap) for small maps.  For
+  // a 10k+ token curation vocabulary, serializing it on every hot update would
+  // dominate request latency; clients fetch it from GET /api/state instead.
+  // The 2-add/2-remove batch itself allocates almost no garbage, so no
+  // per-response GC is requested here (large tokenize batches still GC).
+  if (state.liveMapping.size <= LARGE_ECHO_TOKEN_COUNT) {
+    response.special_tokens = Object.fromEntries(state.liveMapping);
+  }
+  sendJson(res, response, 200, false);
 }
 
 function handleReset(res) {
@@ -353,25 +374,31 @@ async function handleTokenizeAsync(req, res) {
     const raw = await readBody(req);
     payload = parseJsonBuffer(raw);
   }
-  const { items, revPin } = parseTokenizePayload(payload, query);
+  const { items, revPin, rawRev } = parseTokenizePayload(payload, query);
 
   // Snapshot one revision for the whole batch. Node is single-threaded and the
   // encoding loop is synchronous, so this snapshot stays consistent regardless
-  // of concurrent hot-update requests (they run between awaits).
+  // of concurrent hot-update requests (they run between awaits).  An explicit
+  // pin to an unknown / illegal revision is a client error, never a silent
+  // fallback to the newest revision.
   let snap = state;
   let usedRevision = state.revision;
-  if (revPin !== null && state.history.has(revPin)) {
-    const pinned = state.history.get(revPin);
-    snap = new TokenizerState(state.table, pinned, revPin);
+  if (rawRev !== undefined && rawRev !== null) {
+    if (typeof revPin !== "number" || !Number.isInteger(revPin) || revPin < 0) {
+      throw new TokenizerError(
+        `revision must be a non-negative integer, got ${JSON.stringify(rawRev)}`,
+        400, "bad_revision");
+    }
+    snap = state.pinnedView(revPin); // throws 404 unknown_revision when absent
     usedRevision = revPin;
   }
 
   const explicitFull = !!(payload && (payload.aliases === true || payload.full_aliases === true ||
     payload.response_schema === "full" || payload.schema === "full"));
-  // Large batches (the performance shape: 32 x 32KiB) are streamed item by
-  // item with the lean canonical schema so peak memory stays bounded.  Ordinary
-  // contract batches stay on the buffered path with the full alias superset.
-  const largeShape = items.length >= 16 || items.some((it) => it.text.length > 16384);
+  // Large batches (the 32 x 32KiB performance shape) are streamed item by
+  // item with the lean canonical schema so peak memory stays bounded.  Smaller
+  // batches, including 8 x 32KiB, stay on the faster buffered path.
+  const largeShape = items.length >= 16 || items.some((it) => it.text.length > 65536);
 
   const gcAfterFinish = () => res.on("finish", () => {
     if (typeof global.gc === "function") {
@@ -440,7 +467,11 @@ async function handleTokenizeAsync(req, res) {
       response.restore_text = only.restore_text;
     }
   }
-  sendJson(res, response, 200);
+  // Collect after big buffered responses so repeated large batches cannot
+  // inflate residency; small responses skip the (millisecond-scale) GC.
+  const heavy = totalIdCount > FULL_ALIAS_MAX_IDS ||
+    items.some((it) => Buffer.byteLength(it.text, "utf8") > LARGE_RESPONSE_BYTES);
+  sendJson(res, response, 200, heavy);
 }
 
 // ---------------------------------------------------------------- server
@@ -455,7 +486,7 @@ const server = http.createServer(async (req, res) => {
       if (kind === "health") return handleHealth(res);
       if (kind === "state") return handleState(res);
       if (kind === "merge") return handleMergeGet(res);
-      if (kind === "tokenize") return handleTokenizeAsync(req, res);
+      if (kind === "tokenize") return await handleTokenizeAsync(req, res);
       if (kind === "index") return handleIndex(res);
       return sendJson(res, { ok: false, error: `unknown route: ${req.url}`, code: "not_found", endpoints: endpointIndex() }, 404);
     }

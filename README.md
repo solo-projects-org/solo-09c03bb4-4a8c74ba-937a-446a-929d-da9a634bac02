@@ -116,6 +116,16 @@ curl -s localhost:8000/api/tokenize -d '{"texts":["测"],"limit":2}'
 校验失败返回 `400/409` 与 `{"ok":false,"error":...,"code":...,"revision":...}`，
 现态不变。
 
+**重载安全（与特殊词元 ID 互不撞号、旧修订不被篡改）：**
+
+- 新表先整体校验；任一规则非法则整表拒收，现态不变。
+- 表内任一输出 ID 若正被某个**在用特殊词元**占用，整表拒收
+  （`409 id_conflict`，错误信息给出撞号词元），当前表与全部修订快照均不变。
+  先删掉该特殊词元释放 ID 后即可用同号规则重载。
+- 重载只重指**当前修订**的合并表；历史修订快照仍引用旧表，故钉住旧 revision
+  回放的永远是该修订当时生效的合并表与特殊词元。合并表重载本身不推进特殊词元
+  `revision`。
+
 ### `POST /api/special-tokens`
 
 一个批次可同时增删，**一次成功只推进一个修订号**：
@@ -136,9 +146,31 @@ curl -s localhost:8000/api/tokenize -d '{"texts":["测"],"limit":2}'
                    {"op":"remove","token":"x"}]}`
 - 省略 id 的新增会自动分配不与字节/合并输出/已有特殊 ID 冲突的 `>=256` ID。
 
-成功响应含新 `revision`、`added:[{token,id}]`、`removed:[...]` 与最新映射。
+成功响应含新 `revision`、`added:[{token,id}]`、`removed:[...]`、
+`add_count/remove_count` 与 `special_token_count`。当在用词元不超过 4096 条时还回带
+完整 `special_tokens` 映射；词元量上万后为保证热更延迟，逐批响应只回增量（完整映射
+随时可由 `GET /api/state` 读取），其余字段不变。
 非法/冲突整批 `400/409` 拒收，`revision` 不变。`DELETE /api/special-tokens`
 支持 `{"remove":[...]}` 或 `?remove=a,b`。
+
+### 多版回放示例（任务书场景）
+
+```bash
+# 初始表只含 (98,99)->257
+curl -s localhost:8000/api/merge-table -d '{"rules":[[98,99,257]]}'
+curl -s localhost:8000/api/special-tokens -d '{"add":{"bc":300}}'   # -> revision 1
+curl -s localhost:8000/api/tokenize -d '{"text":"abbc","revision":1}'
+#   ids = [97, 98, 300]
+curl -s localhost:8000/api/special-tokens -d '{"remove":["bc"]}'    # -> revision 2
+# 300 已释放：用 (97,98)->300 重载（不推进特殊词元 revision）
+curl -s localhost:8000/api/merge-table -d '{"rules":[[97,98,300]]}'
+curl -s localhost:8000/api/tokenize -d '{"text":"abbc","revision":1}'
+#   钉旧版仍是 [97, 98, 300]（旧表 + bc:300）
+curl -s localhost:8000/api/tokenize -d '{"text":"abbc","revision":2}'
+#   新版为 [300, 98, 99]（新表，无 bc 特殊词元）
+curl -s localhost:8000/api/tokenize -d '{"text":"abbc","revision":999}'
+#   404 {"code":"unknown_revision", ...}；revision=-1 / 1.5 / "v2" -> 400 bad_revision
+```
 
 ### `POST /api/tokenize`
 
@@ -152,7 +184,11 @@ curl -s localhost:8000/api/tokenize -d '{"texts":["测"],"limit":2}'
 - 单条也可用 `{"text":"abcbc"}`（响应顶层会镜像 `ids/total/fallback/text/revision`）。
 - 每条可单独给 `limit` / `max_tokens` / `max_length`；顶层 `limit` 作为默认。
 - 字节预算模式：`"max_bytes": N` 或 `"byte_limit": N`（按词元字节跨度累计）。
-- 可选 `"revision": N` 钉住历史特殊词元快照（服务保留各修订快照）。
+- 可选 `"revision": N` **钉住历史修订**（范围 `0..当前 revision`）。服务为每个修订
+  保留不可变快照（该修订生效时的合并表 + 特殊词元持久 trie），钉住即按该版的合并表
+  与词元精确复现分词；相邻修订的 trie 只复制被改动的字节路径（路径复制），因此快照
+  几乎不占额外内存。**未知或非法修订号（负数、小数、非整数）返回 4xx**
+  （`404 unknown_revision` / `400 bad_revision`），绝不静默退回最新版。
 
 响应（大批量为流式紧凑 JSON；小请求附带更多别名字段）：
 
@@ -211,21 +247,49 @@ node scripts/bench_node.mjs --mode http --profile all --repeats 3
 node scripts/bench_node.mjs --mode inproc --profile all
 ```
 
-Python 参考实现（`app/`，同样算法、含 400 例随机朴素对拍）在该规模约 1.6–2.3s，
+### 热更与多版快照基准（新 SLO）
+
+负载：16384 条规则 + 16384 条 12..32 字节特殊词元预热；随后 200 轮、每轮 2 增 2 删；
+再钉住 revision 1 / 100 / 201 各跑 8×32KiB 分词。复现：
+
+```bash
+node --expose-gc scripts/bench_hot.mjs --mode inproc
+node --expose-gc scripts/bench_hot.mjs --mode http --port 8141
+```
+
+本机实测（Node，HTTP 模式含 JSON/loopback 开销）：
+
+| 指标 | 预算 | 实测（中位/典型） |
+|---|---|---|
+| 热更（2 增 2 删）中位耗时 | ≤ 25 ms | 约 7–10 ms |
+| 钉版 8×32KiB 分词（服务端） | ≤ 250 ms | 约 70–115 ms |
+| 常驻 RSS 增量（相对预热后基线） | ≤ 128 MiB | 约 22–35 MiB |
+| 峰值 HWM 增量 | ≤ 128 MiB | 约 40–90 MiB |
+
+关键在于热更只做持久 trie 的**路径复制**（每条词元 12..32 个节点）并就地维护活词元
+映射，历史快照只持有各自的 trie 根，不再每版整表复制——200 轮后保留堆增量仅数 MiB，
+旧实现同场景几十轮即 OOM。Python 参考实现热更中位约 5–6 ms、峰值 RSS 增量约 7 MiB，
+分词约 0.3s（参考实现，非 Compose 主服务）。
+
+Python 参考实现（`app/`，同样算法、含 400 例随机朴素对拍）在大批量分词规模约 1.6–2.3s，
 故 Compose 主服务选用 Node。
 
 ## 测试
 
 ```bash
-# 引擎语义 + 500 例与朴素贪心的随机对拍 + 截断性质（Node）
+# 引擎语义 + 500 例与朴素贪心的随机对拍 + 截断性质 + 多版快照/撞号拒收（Node）
 node tests/test_node_engine.mjs
 
 # 引擎语义 + 400 例对拍（Python 参考）
 python3 -I tests/test_engine.py
 
-# 真实起服务的 51 项 HTTP 契约测试（规格全流程 / 原子拒收 / 别名 / 并发）
+# 真实起服务的 73 项 HTTP 契约测试（规格全流程 / 原子拒收 / 别名 / 并发 /
+# 多版钉住回放 / 合并表撞号拒收 / 非法修订号 4xx）
 python3 -I tests/test_http.py --node          # 测 Node 服务（默认端口 8123）
 python3 -I tests/test_http.py                 # 测 Python 参考服务
+
+# Node / Python 跨语言对拍
+python3 -I tests/cross_diff_gen.py && node tests/cross_diff.mjs
 ```
 
 ## 目录
@@ -235,10 +299,10 @@ Dockerfile              # node:22-slim 镜像
 docker-compose.yml      # 一键启动，8000 端口 + 健康检查
 .dockerignore
 node_service/
-  tokenizer.js          # 合并表校验、特殊词元 trie、堆+链表 BPE、UTF-8 回退
+  tokenizer.js          # 合并表校验、持久 trie 特殊词元与多版快照、堆+链表 BPE、UTF-8 回退
   server.js             # 零依赖 HTTP 服务、路由/别名、批次快照、流式响应
   package.json
 app/                    # 等价 Python 参考实现（engine.py / server.py）
 tests/                  # 引擎对拍与 HTTP 契约测试
-scripts/                # 性能/内存基准（bench.py / bench_node.mjs）
+scripts/                # 基准：bench_node.mjs（分词）、bench_hot.mjs（热更/多版快照 SLO）、bench.py
 ```
